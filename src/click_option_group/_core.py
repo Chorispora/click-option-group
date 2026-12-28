@@ -28,6 +28,12 @@ from ._helpers import (
 FC = Union[Callable, click.Command]
 
 
+def _show_help(ctx: click.Context, _param: click.Parameter, value: bool) -> None:
+    if value and not ctx.resilient_parsing:
+        click.echo(ctx.get_help(), color=ctx.color)
+        ctx.exit()
+
+
 class GroupedOption(click.Option):
     """Represents grouped (related) optional values
 
@@ -62,6 +68,11 @@ class GroupedOption(click.Option):
         """
         return self.__group
 
+    @property
+    def _participates_in_validation(self) -> bool:
+        # Built-in help is an eager exit, not an input to the command.
+        return self.callback is not _show_help
+
     def handle_parse_result(
         self,
         ctx: click.Context,
@@ -69,7 +80,7 @@ class GroupedOption(click.Option):
         args: List[str],
     ) -> Tuple[Any, List[str]]:
         with augment_usage_errors(ctx, param=self):
-            if not ctx.resilient_parsing:
+            if not ctx.resilient_parsing and self._participates_in_validation:
                 self.group.handle_parse_result(self, ctx, opts)
         return super().handle_parse_result(ctx, opts, args)
 
@@ -245,10 +256,13 @@ class OptionGroup:
     def handle_parse_result(self, option: GroupedOption, ctx: click.Context, opts: Mapping[str, Any]) -> None:
         """The method should be used for adding specific behavior and relation for options in the group"""
 
+    def _get_validation_options(self, ctx: click.Context) -> Dict[str, GroupedOption]:
+        return {name: opt for name, opt in self.get_options(ctx).items() if opt._participates_in_validation}
+
     def _get_given_option_names(self, ctx: click.Context, opts: Mapping[str, Any]) -> Set[str]:
         return {
             name
-            for name, opt in self.get_options(ctx).items()
+            for name, opt in self._get_validation_options(ctx).items()
             if name in opts or opt.value_from_envvar(ctx) is not None
         }
 
@@ -324,7 +338,8 @@ class RequiredAnyOptionGroup(OptionGroup):
         if option.name in opts:
             return
 
-        if all(o.hidden for o in self.get_options(ctx).values()):
+        options = self._get_validation_options(ctx)
+        if all(o.hidden for o in options.values()):
             cls_name = self.__class__.__name__
             group_name = self._group_name_str()
 
@@ -333,7 +348,7 @@ class RequiredAnyOptionGroup(OptionGroup):
 
         if not self._get_given_option_names(ctx, opts):
             group_name = self._group_name_str()
-            option_info = self.get_error_hint(ctx)
+            option_info = self.get_error_hint(ctx, set(options))
 
             msg = f"At least one of the following options from {group_name} option group is required:\n{option_info}"
             raise click.UsageError(
@@ -357,7 +372,7 @@ class RequiredAllOptionGroup(OptionGroup):
         return [*super().name_extra, "required_all"]
 
     def handle_parse_result(self, option: GroupedOption, ctx: click.Context, opts: Mapping[str, Any]) -> None:
-        required_names = set(self.get_options(ctx)) - self._get_given_option_names(ctx, opts)
+        required_names = set(self._get_validation_options(ctx)) - self._get_given_option_names(ctx, opts)
 
         if required_names:
             group_name = self._group_name_str()
@@ -416,7 +431,7 @@ class RequiredMutuallyExclusiveOptionGroup(MutuallyExclusiveOptionGroup):
 
         if not given_option_names:
             group_name = self._group_name_str()
-            option_info = self.get_error_hint(ctx)
+            option_info = self.get_error_hint(ctx, set(self._get_validation_options(ctx)))
 
             msg = (
                 f"Missing one of the required mutually exclusive options from {group_name} option group:\n{option_info}"
@@ -443,12 +458,12 @@ class AllOptionGroup(OptionGroup):
         return [*super().name_extra, "all_or_none"]
 
     def handle_parse_result(self, option: GroupedOption, ctx: click.Context, opts: Mapping[str, Any]) -> None:
-        option_names = set(self.get_options(ctx))
+        option_names = set(self._get_validation_options(ctx))
         given_option_names = self._get_given_option_names(ctx, opts)
 
         if given_option_names and given_option_names != option_names:
             group_name = self._group_name_str()
-            option_info = self.get_error_hint(ctx)
+            option_info = self.get_error_hint(ctx, option_names)
 
             msg = f"All options from {group_name} option group should be specified or none should be specified. Missing required options:\n{option_info}"
             raise click.UsageError(
